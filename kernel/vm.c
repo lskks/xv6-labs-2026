@@ -17,6 +17,9 @@ extern char etext[]; // kernel.ld sets this to end of kernel code.
 
 extern char trampoline[]; // trampoline.S
 
+extern int refcnt[PHYSTOP/4096]; // the reference count of pages
+extern struct spinlock refcnt_lock; // the lock for refcnt
+
 // Make a direct-map page table for the kernel.
 pagetable_t
 kvmmake(void)
@@ -301,7 +304,7 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   pte_t *pte;
   uint64 pa, i;
   uint flags;
-  char *mem;
+  // char *mem;
 
   for (i = 0; i < sz; i += PGSIZE) {
     if ((pte = walk(old, i, 0)) == 0)
@@ -309,14 +312,18 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
     if ((*pte & PTE_V) == 0)
       continue; // physical page hasn't been allocated
     pa = PTE2PA(*pte);
+    if (*pte & PTE_W) {
+      *pte &= (~(PTE_W));
+      *pte |= PTE_S;
+    }
     flags = PTE_FLAGS(*pte);
-    if ((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char *)pa, PGSIZE);
-    if (mappages(new, i, PGSIZE, (uint64)mem, flags) != 0) {
-      kfree(mem);
+    if (mappages(new, i, PGSIZE, (uint64)pa, flags) != 0) {
+      // kfree(mem);
       goto err;
     }
+    acquire(&refcnt_lock);
+    refcnt[REFCNT_IND((uint64)pa)]++;
+    release(&refcnt_lock);
   }
   return 0;
 
@@ -361,7 +368,32 @@ copyout(pagetable_t pagetable, uint64 psz, uint64 dstva, char *src, uint64 len)
 
     pte = walk(pagetable, va0, 0);
     // forbid copyout over read-only user text pages.
-    if ((*pte & PTE_W) == 0)
+    if ((*pte & PTE_W) == 0) {
+      if (*pte & PTE_S) {
+        uint64 mem = (uint64)kalloc();
+
+        if (mem == 0) {
+          setkilled(myproc());
+          return 0;
+        }
+      
+        memset(&mem, 0, PGSIZE);
+        memmove((char*)&mem, (char*)PTE2PA(*pte), PGSIZE);
+      
+
+        uint64 perm = PTE_FLAGS(*pte);
+        perm |= PTE_W;
+        perm &= (~(PTE_S));
+        uvmunmap(pagetable, va0, 1, 1);
+        if (mappages(pagetable, va0, PGSIZE, mem, perm) != 0) {
+          kfree((void *)mem);
+          setkilled(myproc());
+          return 0;
+        }
+        return mem;
+      }
+    }
+    else
       return -1;
 
     n = PGSIZE - (dstva - va0);
@@ -463,6 +495,33 @@ vmfault(pagetable_t pagetable, uint64 psz, uint64 va, int read)
   if (va >= psz)
     return 0;
   va = PGROUNDDOWN(va);
+
+  uint64* pte = walk(pagetable, va, 0);
+
+  if (pte != 0 && (*pte & PTE_V) && (*pte & PTE_S) && read == 0) {
+    mem = (uint64)kalloc();
+
+    if (mem == 0) {
+      setkilled(myproc());
+      return 0;
+    }
+
+    memset(&mem, 0, PGSIZE);
+    memmove((char*)&mem, (char*)PTE2PA(*pte), PGSIZE);
+
+    
+    uint64 perm = PTE_FLAGS(*pte);
+    perm |= PTE_W;
+    perm &= (~(PTE_S));
+    uvmunmap(pagetable, va, 1, 1);
+    if (mappages(pagetable, va, PGSIZE, mem, perm) != 0) {
+      kfree((void *)mem);
+      setkilled(myproc());
+      return 0;
+    }
+    return mem;
+  }
+
   if (ismapped(pagetable, va)) {
     return 0;
   }
