@@ -17,7 +17,7 @@ extern char etext[]; // kernel.ld sets this to end of kernel code.
 
 extern char trampoline[]; // trampoline.S
 
-extern int refcnt[PHYSTOP/4096]; // the reference count of pages
+extern int refcnt[(PHYSTOP - KERNBASE)/PGSIZE]; // the reference count of pages
 extern struct spinlock refcnt_lock; // the lock for refcnt
 
 // Make a direct-map page table for the kernel.
@@ -367,34 +367,31 @@ copyout(pagetable_t pagetable, uint64 psz, uint64 dstva, char *src, uint64 len)
     }
 
     pte = walk(pagetable, va0, 0);
-    // forbid copyout over read-only user text pages.
-    if ((*pte & PTE_W) == 0) {
-      if (*pte & PTE_S) {
-        uint64 mem = (uint64)kalloc();
+    if (*pte & PTE_S) {
+      // shared copy-on-write page: allocate a private copy.
+      uint64 mem = (uint64)kalloc();
 
-        if (mem == 0) {
-          setkilled(myproc());
-          return 0;
-        }
-      
-        memset(&mem, 0, PGSIZE);
-        memmove((char*)&mem, (char*)PTE2PA(*pte), PGSIZE);
-      
-
-        uint64 perm = PTE_FLAGS(*pte);
-        perm |= PTE_W;
-        perm &= (~(PTE_S));
-        uvmunmap(pagetable, va0, 1, 1);
-        if (mappages(pagetable, va0, PGSIZE, mem, perm) != 0) {
-          kfree((void *)mem);
-          setkilled(myproc());
-          return 0;
-        }
-        return mem;
+      if (mem == 0) {
+        setkilled(myproc());
+        return -1;
       }
-    }
-    else
+
+      memmove((char *)mem, (char *)PTE2PA(*pte), PGSIZE);
+
+      uint64 perm = PTE_FLAGS(*pte);
+      perm |= PTE_W;
+      perm &= ~PTE_S;
+      uvmunmap(pagetable, va0, 1, 1);
+      if (mappages(pagetable, va0, PGSIZE, mem, perm) != 0) {
+        kfree((void *)mem);
+        setkilled(myproc());
+        return -1;
+      }
+      pa0 = mem;
+    } else if ((*pte & PTE_W) == 0) {
+      // forbid copyout over read-only user text pages.
       return -1;
+    }
 
     n = PGSIZE - (dstva - va0);
     if (n > len)
@@ -506,10 +503,8 @@ vmfault(pagetable_t pagetable, uint64 psz, uint64 va, int read)
       return 0;
     }
 
-    memset(&mem, 0, PGSIZE);
-    memmove((char*)&mem, (char*)PTE2PA(*pte), PGSIZE);
+    memmove((char*)mem, (char*)PTE2PA(*pte), PGSIZE);
 
-    
     uint64 perm = PTE_FLAGS(*pte);
     perm |= PTE_W;
     perm &= (~(PTE_S));
