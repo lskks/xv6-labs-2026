@@ -15,5 +15,7 @@ struct spinlock {
 // Reader-writer lock.
 struct rwspinlock {
   // Put your implementation here.
+  int reader;
+  int has_writer;
 };
 #endif

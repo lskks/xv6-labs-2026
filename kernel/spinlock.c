@@ -130,30 +130,53 @@ static void
 read_acquire_inner(struct rwspinlock *rwlk)
 {
   // Put your implementation here.
+  while (1) {
+    if (__atomic_load_n(&rwlk->has_writer, __ATOMIC_SEQ_CST))
+      continue;
+
+    int expected = __atomic_load_n(&rwlk->reader, __ATOMIC_SEQ_CST);
+    if (expected < 0) {
+      continue;
+    }
+
+    if (__atomic_compare_exchange_n(&rwlk->reader, &expected, expected + 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+      break;
+  }
 }
 
 static void
 read_release_inner(struct rwspinlock *rwlk)
 {
   // Put your implementation here.
+  __atomic_sub_fetch(&rwlk->reader, 1, __ATOMIC_SEQ_CST);
 }
 
 static void
 write_acquire_inner(struct rwspinlock *rwlk)
 {
   // Put your implementation here.
+  __atomic_store_n(&rwlk->has_writer, 1, __ATOMIC_SEQ_CST);
+  while (1) {
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&rwlk->reader, &expected, -1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+      break;
+  }
 }
 
 static void
 write_release_inner(struct rwspinlock *rwlk)
 {
   // Put your implementation here.
+  __atomic_store_n(&rwlk->has_writer, 0, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&rwlk->reader, 0, __ATOMIC_SEQ_CST);
 }
 
 void
 initrwlock(struct rwspinlock *rwlk)
 {
   // Put your implementation here.
+  rwlk->reader = 0;
+  rwlk->has_writer = 0;
 }
 
 void
